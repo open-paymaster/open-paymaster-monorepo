@@ -13,6 +13,16 @@ import {Test} from "forge-std/Test.sol";
 contract UserOpHelper is Test {
     using ERC4337Utils for PackedUserOperation;
 
+    struct GasConfiguration {
+        uint256 callGasLimit; // The amount of gas to allocate the main execution call
+        uint256 verificationGasLimit; //The amount of gas to allocate for the verification step
+        uint256 preVerificationGas; // Extra gas to pay the bundler
+        uint256 paymasterVerificationGasLimit; // The amount of gas to allocate for the paymaster validation code (only if paymaster exists)
+        uint256 paymasterPostOpGasLimit; // The amount of gas to allocate for the paymaster post-operation code (only if paymaster exists)
+        uint256 maxFeePerGas; // Maximum fee per gas (similar to EIP-1559 max_fee_per_gas)
+        uint256 maxPriorityFeePerGas; // Maximum priority fee per gas (similar to EIP-1559 max_priority_fee_per_gas)
+    }
+
     /**
      * @dev Constructs a basic UserOperation for testing
      */
@@ -45,20 +55,31 @@ contract UserOpHelper is Test {
     }
 
     /**
-     * @dev Builds paymaster data for the OpenPaymaster with Pyth price updates
+     * @dev Builds paymaster data for the OpenPaymaster.
+     *
+     * paymasterData layout (after the paymaster address + gas limit prefix):
+     *   abi.encode(uint256 poolId, uint8 mode, bytes paymentData)
+     *
+     * poolId is computed via OpenPaymaster.poolIdFor(token, oracle, lpFeeBps, rebalancingFeeBps).
+     *
+     * mode 0 — TRANSFER_FROM:          paymentData = ""
+     * mode 1 — ERC2612_PERMIT:         paymentData = abi.encode(deadline, v, r, s)
+     * mode 2 — ERC3009_AUTHORIZATION:  paymentData = abi.encode(validAfter, validBefore, nonce, v, r, s)
+     * mode 3 — PERMIT2:                paymentData = abi.encode(nonce, deadline, signature)
      */
     function buildPaymasterData(
         address paymaster,
         uint128 paymasterVerificationGasLimit,
         uint128 paymasterPostOpGasLimit,
-        address token,
-        bytes[] memory priceUpdateData
+        uint256 poolId,
+        uint8 mode,
+        bytes memory paymentData
     ) public pure returns (bytes memory) {
         return abi.encodePacked(
             paymaster,
             paymasterVerificationGasLimit,
             paymasterPostOpGasLimit,
-            abi.encode(token, priceUpdateData)
+            abi.encode(poolId, mode, paymentData)
         );
     }
 

@@ -187,7 +187,8 @@ abstract contract ERC6909NativeVault is ERC6909TokenSupply {
     /**
      * @dev Withdraw/redeem common workflow.
      *
-     * IMPORTANT: this function should be overridden and extended to send ETH to the receiver.
+     * IMPORTANT: This function MUST be overridden and extended to send ETH to the receiver, as
+     * it doesn't do it by default.
      */
     function _withdraw(
         address caller,

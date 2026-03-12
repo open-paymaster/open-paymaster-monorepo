@@ -9,183 +9,283 @@ import {
 } from "@openzeppelin/contracts/account/utils/draft-ERC4337Utils.sol";
 import {IEntryPoint} from "@openzeppelin/contracts/interfaces/draft-IERC4337.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Permit} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Permit.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 // Internal
 import {BasePaymaster} from "./BasePaymaster.sol";
 import {EntryPointVault} from "./EntryPointVault.sol";
 import {IOracle} from "../interfaces/IOracle.sol";
-import {PythOracleAdapter} from "../periphery/PythOracleAdapter.sol";
+import {IERC3009} from "../interfaces/IERC3009.sol";
+import {IPermit2} from "../interfaces/IPermit2.sol";
+import {ISignatureTransfer} from "../interfaces/IPermit2.sol";
 
 /// @title OpenPaymaster
-/// @notice A trustless paymaster that allows users to pay for gas with any token.
+/// @notice A trustless paymaster that allows users to pay for gas fees with any token.
 ///
-/// While most ERC-4337 token paymasters are designed to be owned and operated by a third party and support a single token,
-/// this proposed paymaster is fully decentralized, trustless, and supports any token by initializing new pools.
-/// Additionally, the fees are not fixed by a third party, but rather determined by the liquidity providers and rebalancers,
-/// who are incentivized to compete against each other to keep the pools healthy and balanced by offering the best pricing.
+/// While most ERC-4337 paymasters are designed to be owned and operated by a third party and support a single token,
+/// this paymaster is fully decentralized and ungoverned, and supports any token by initializing new pools.
 ///
 /// Roles:
 /// - Liquidity Providers: provides ETH to the paymaster determining which tokens they're willing to support,
 ///  earning a yield from LPFees paid by the users. LP's can add and withdraw liquidity at any time.
 ///
-/// - Users: pays for gas with any token by using the paymaster, paying a premium price of LPFees + RebalancingFees,
-///  to the LP's and Rebalancers respectively, which maintains the system sustainable and healthy.
+/// - Users: uses the paymaster to pay for gas with any token, paying a premium price of LPFees + RebalancingFees,
+///  to the LP's and Rebalancers respectively, which maintains the system economically sustainable and healthy.
 ///
-/// - Rebalancers: refill the pool with ETH by buying tokens at a discount price of RebalancingFees,
-///  being able to make an arbitrage profit by reselling on the secondary market, while keeping the pools healthy.
+/// - Rebalancers: refill the pool with ETH by buying tokens at a discount price of RebalancingFees, leveraging
+/// arbitrage opportunities by reselling on the secondary market, while keeping the pools filled with native reserves.
 ///
 /// TODO:
-/// - Permit1 & Permit2 integration for gasless prepayment approvals.
-/// - Supporting multiple pools for a given token, with different LPFees and RebalancingFees
-///   configurations, so that different liquidity providers can compete to offer the best pricing.
-/// - Generalizing the Oracle to be able to support any token price feed.
 /// - Optionally invest idle ETH and token reserves into a yield-bearing protocol, to generate an extra yield for the LP's.
+/// - Rework `rebalancingFeeBps` to be a relationship between the token reserves and the eth reserves.
+///   A curve may be implemented where the rebalancing the fee is maximum at minimun eth reserves and minimum at maximum eth reserves.
 ///
 contract OpenPaymaster is BasePaymaster, EntryPointVault {
     using ERC4337Utils for PackedUserOperation;
     using SafeERC20 for IERC20;
     using Math for *;
 
+    /// @dev Canonical Uniswap Permit2 deployment address
+    address internal constant PERMIT2 = 0x000000000022D473030F116dDEE9F6B43aC78BA3;
+
     struct Pool {
-        // the token address that the pool accepts as gas payment
-        address token;
-        // the oracle that provides the token price
-        address oracle;
-        // the pool LP fee expressed in basis points (bps)
-        // i.e: 100 bps = 1%
+        // the token that the pool accepts as gas payment
+        IERC20 token;
+        // the oracle that provides the token price in ETH
+        IOracle oracle;
+        // the pool LP fee expressed in basis points (bps), i.e: 100 bps = 1%
         uint24 lpFeeBps;
-        // the pool rebalancing fee expressed in basis points (bps)
-        // i.e: 100 bps = 1%
-        //
-        // @TODO: the pool fee should be a relationship between the token reserves and the eth reserves.
-        // A kind of bounding curve must be implemented where:
-        // When ethReserves are zero, the fee is maximum (e.g 2%)
-        // When tokenReserves are zero, the fee is minimum (e.g 0%)
+        // the pool rebalancing fee expressed in basis points (bps), i.e: 100 bps = 1%
         uint24 rebalancingFeeBps;
     }
 
-    // emitted when a new pool is initialized
-    event PoolInitialized(address token, address oracle, uint24 lpFeeBps, uint24 rebalancingFeeBps);
-
-    // emitted when a pool is rebalanced
-    event PoolRebalanced(address token, uint256 ethAmount, uint256 tokenAmount);
-
-    // thrown when a pool is already initialized
-    error PoolAlreadyInitialized(address token);
-
-    // thrown when a pool is not initialized
-    error PoolNotInitialized(address token);
-
-    // thrown when a pool does not have enough eth reserves
-    error PoolNotEnoughEthReserves(uint256 ethRequired);
-
-    // thrown when a pool does not have enough token reserves
-    error PoolNotEnoughTokenReserves(uint256 tokensRequired);
-
-    // thrown when an invalid oracle is provided
-    error InvalidOracle(address oracle);
-
-    // thrown when an invalid pool fee configuration is provided
-    error InvalidPoolFeeBps(uint24 lpFeeBps, uint24 rebalancingFeeBps);
-
-    // thrown when not enough eth is sent
-    error NotEnoughEthSent(uint256 ethSent, uint256 ethRequired);
-
-    // thrown when an invalid amount is provided
-    error InvalidAmount(uint256 amount);
-
-    // registry of initialized `pool` for a given `token`
-    mapping(address token => Pool pool) public pools;
-
-    // initializes a new pool for a given `token`, `lpFeeBps`, `rebalancingFeeBps` and `oracle`
-    // NOTE: In the current version, only one pool can be initialized for a given `token`.
-    // @TODO: allow multiple pools for a given `token` with different `lpFeeBps` and `rebalancingFeeBps`.
-    // So that different liquidity providers can compete to offer the best pricing.
-    function initializePool(
-        address token,
-        uint24 lpFeeBps,
-        uint24 rebalancingFeeBps,
-        address oracle
-    ) public {
-        require(pools[token].oracle == address(0), PoolAlreadyInitialized(token));
-        require(oracle != address(0), InvalidOracle(oracle));
-        require(
-            lpFeeBps >= 0 && rebalancingFeeBps >= 0 && lpFeeBps + rebalancingFeeBps <= 10000,
-            InvalidPoolFeeBps(lpFeeBps, rebalancingFeeBps)
-        );
-
-        pools[token].token = token;
-        pools[token].oracle = oracle;
-        pools[token].lpFeeBps = lpFeeBps;
-        pools[token].rebalancingFeeBps = rebalancingFeeBps;
-
-        emit PoolInitialized(token, oracle, lpFeeBps, rebalancingFeeBps);
+    enum PaymentMode {
+        ERC20_TRANSFER_FROM,
+        ERC2612_PERMIT,
+        ERC3009_AUTHORIZATION,
+        PERMIT2_SIGNATURE_TRANSFER
     }
 
+    /// @dev Emitted when a new pool is initialized
+    event PoolInitialized(
+        uint256 indexed poolId,
+        address indexed token,
+        address oracle,
+        uint24 lpFeeBps,
+        uint24 rebalancingFeeBps
+    );
+
+    /// @dev Emitted when a pool is rebalanced
+    event PoolRebalanced(uint256 indexed poolId, uint256 ethAmount, uint256 tokenAmount);
+
+    /// @dev Thrown when a pool is already initialized
+    error PoolAlreadyInitialized(uint256 poolId);
+
+    /// @dev Thrown when a pool is not initialized
+    error PoolNotInitialized(uint256 poolId);
+
+    /// @dev Thrown when a pool does not have enough eth reserves
+    error PoolNotEnoughEthReserves(uint256 ethRequired);
+
+    /// @dev Thrown when a pool does not have enough token reserves
+    error PoolNotEnoughTokenReserves(uint256 tokensRequired);
+
+    /// @dev Thrown when an invalid token is provided
+    error InvalidToken(address token);
+
+    /// @dev Thrown when an invalid oracle is provided
+    error InvalidOracle(address oracle);
+
+    /// @dev Thrown when an invalid pool fee configuration is provided
+    error InvalidPoolFeeBps(uint24 lpFeeBps, uint24 rebalancingFeeBps);
+
+    /// @dev Thrown when not enough eth is sent
+    error NotEnoughEthSent(uint256 ethSent, uint256 ethRequired);
+
+    /// @dev Thrown when an invalid amount is provided
+    error InvalidAmount(uint256 amount);
+
+    /// @dev Thrown when an unsupported payment mode is provided
+    error UnsupportedPaymentMode(uint8 mode);
+
+    /// @dev Mapping of initialized pools keyed by `poolId`
+    mapping(uint256 poolId => Pool pool) public pools;
+
+    /// @dev Deterministic pool identifier derived from its parameters.
+    function poolId(IERC20 token, IOracle oracle, uint24 lpFeeBps, uint24 rebalancingFeeBps)
+        public
+        pure
+        returns (uint256)
+    {
+        return uint256(keccak256(abi.encode(token, oracle, lpFeeBps, rebalancingFeeBps)));
+    }
+
+    /// @dev Initializes a new pool for `token` with a specific `oracle` and fee configuration.
+    function initializePool(IERC20 token, IOracle oracle, uint24 lpFeeBps, uint24 rebalancingFeeBps)
+        public
+    {
+        uint256 id = poolId(token, oracle, lpFeeBps, rebalancingFeeBps);
+        require(address(pools[id].token) == address(0), PoolAlreadyInitialized(id));
+
+        require(address(token) != address(0), InvalidToken(address(token)));
+        require(address(oracle) != address(0), InvalidOracle(address(oracle)));
+        require(
+            lpFeeBps + rebalancingFeeBps <= 10000, InvalidPoolFeeBps(lpFeeBps, rebalancingFeeBps)
+        );
+
+        pools[id] = Pool({
+            token: token, oracle: oracle, lpFeeBps: lpFeeBps, rebalancingFeeBps: rebalancingFeeBps
+        });
+
+        emit PoolInitialized(id, address(token), address(oracle), lpFeeBps, rebalancingFeeBps);
+    }
+
+    /// @dev Validates the user operation and returns the context and validation data.
+    ///
+    /// The paymaster is prefunded with the selected payment mode that must be encoded in the `paymasterData`.
+    ///
+    /// Paymaster data layout: abi.encode(uint256 poolId, uint8 mode, bytes paymentData)
+    ///  uint256 poolId        — identifies the pool (use {poolId} to compute it off-chain)
+    ///  uint8 mode            — payment collection method (see {PaymentMode})
+    ///  bytes paymentData     — ABI-encoded, mode-specific authorization data (empty for TRANSFER_FROM)
+    ///
     function _validatePaymasterUserOp(PackedUserOperation calldata userOp, bytes32, uint256 maxCost)
         internal
         virtual
         override
         returns (bytes memory context, uint256 validationData)
     {
-        // decode the token and price update data from paymaster data
-        (address token) = abi.decode(userOp.paymasterData(), (address));
+        // decode the pool id, payment mode, and mode-specific authorization data
+        (uint256 poolId_, uint8 mode, bytes memory paymentData) =
+            abi.decode(userOp.paymasterData(), (uint256, uint8, bytes));
 
         // verify the pool is initialized
-        Pool memory pool = pools[token];
-        require(pool.oracle != address(0), PoolNotInitialized(token));
+        Pool memory pool = pools[poolId_];
+        require(address(pool.token) != address(0), PoolNotInitialized(poolId_));
 
         // verify the pool has enough eth reserves to cover the gas cost
-        require(getPoolEthReserves(token) >= maxCost, PoolNotEnoughEthReserves(maxCost));
+        require(getPoolEthReserves(poolId_) >= maxCost, PoolNotEnoughEthReserves(maxCost));
 
-        // query the token price from oracle 
-        uint256 tokenPriceInEth = IOracle(pool.oracle).getTokenPriceInEth(token);
+        // query the token price from oracle
+        uint256 tokenPriceInEth = pool.oracle.getTokenPriceInEth(address(pool.token));
 
         // query the fees in basis points for the token pool
         uint24 feesBps = pool.lpFeeBps + pool.rebalancingFeeBps;
 
-        // calculate the prefund amount (conservative estimate)
+        // calculate the max possible user operation cost to prefund
         uint256 gasCost = _gasCost(maxCost, userOp.maxFeePerGas());
         uint256 prefund = _erc20Cost(gasCost, tokenPriceInEth, feesBps);
 
-        // attempt to make the user to pay the prefund amount to this paymaster
-        bool prefunded = IERC20(token).trySafeTransferFrom(userOp.sender, address(this), prefund);
+        // collect the prefund from the user according to the payment mode
+        if (!_prefund(userOp.sender, address(pool.token), mode, paymentData, prefund)) {
+            return (bytes(""), ERC4337Utils.SIG_VALIDATION_FAILED);
+        }
 
-        // if the prefund payment failed, fail the validation
-        if (!prefunded) return (bytes(""), ERC4337Utils.SIG_VALIDATION_FAILED);
-
-        // encode the context for the `postOp` function including price update data
-        context = abi.encode(userOp.sender, token, tokenPriceInEth, feesBps, prefund);
+        // encode context for postOp
+        context = abi.encode(userOp.sender, poolId_, pool.token, tokenPriceInEth, feesBps, prefund);
 
         return (context, validationData);
     }
 
+    /// @dev Collects `amount` of `token` from `sender` using the given payment mode.
+    ///
+    /// Supported payment modes:
+    /// - 0: {PaymentMode.ERC20_TRANSFER_FROM} plain ERC-20 transferFrom (requires prior ERC20 approval)
+    /// - 1: {PaymentMode.ERC2612_PERMIT} EIP-2612 permit + transferFrom (gasless)
+    /// - 2: {PaymentMode.ERC3009_AUTHORIZATION} ERC-3009 receiveWithAuthorization (gasless)
+    /// - 3: {PaymentMode.PERMIT2_SIGNATURE_TRANSFER} Uniswap Permit2 SignatureTransfer (requires prior Permit2 ERC20 approval)
+    ///
+    function _prefund(
+        address sender,
+        address token,
+        uint8 mode,
+        bytes memory paymentData,
+        uint256 amount
+    ) internal virtual returns (bool) {
+        if (mode == uint8(PaymentMode.ERC20_TRANSFER_FROM)) {
+            return IERC20(token).trySafeTransferFrom(sender, address(this), amount);
+        }
+        if (mode == uint8(PaymentMode.ERC2612_PERMIT)) {
+            (uint256 deadline, uint8 v, bytes32 r, bytes32 s) =
+                abi.decode(paymentData, (uint256, uint8, bytes32, bytes32));
+            IERC20Permit(token).permit(sender, address(this), amount, deadline, v, r, s);
+            IERC20(token).safeTransferFrom(sender, address(this), amount);
+            return true;
+        }
+        if (mode == uint8(PaymentMode.ERC3009_AUTHORIZATION)) {
+            (
+                uint256 validAfter,
+                uint256 validBefore,
+                bytes32 nonce,
+                uint8 v,
+                bytes32 r,
+                bytes32 s
+            ) = abi.decode(paymentData, (uint256, uint256, bytes32, uint8, bytes32, bytes32));
+            IERC3009(token)
+                .receiveWithAuthorization(
+                    sender, address(this), amount, validAfter, validBefore, nonce, v, r, s
+                );
+            return true;
+        }
+        if (mode == uint8(PaymentMode.PERMIT2_SIGNATURE_TRANSFER)) {
+            (uint256 nonce, uint256 deadline, bytes memory signature) =
+                abi.decode(paymentData, (uint256, uint256, bytes));
+            IPermit2(PERMIT2)
+                .permitTransferFrom(
+                    ISignatureTransfer.PermitTransferFrom({
+                        permitted: ISignatureTransfer.TokenPermissions({
+                            token: token, amount: amount
+                        }),
+                        nonce: nonce,
+                        deadline: deadline
+                    }),
+                    ISignatureTransfer.SignatureTransferDetails({
+                            to: address(this), requestedAmount: amount
+                        }),
+                    sender,
+                    signature
+                );
+            return true;
+        } else {
+            revert UnsupportedPaymentMode(mode);
+        }
+    }
+
+    /// @dev Refunds the excess token amount to the user and tracks the token reserves and eth consumed by this pool.
     function _postOp(
         PostOpMode,
         bytes calldata context,
         uint256 actualGasCost,
         uint256 actualUserOpFeePerGas
     ) internal virtual override {
-        // decode the context for the `postOp` function
-        (address sender, address token, uint256 tokenPriceInEth, uint256 feesBps, uint256 prefund) =
-            abi.decode(context, (address, address, uint256, uint256, uint256));
+        (
+            address sender,
+            uint256 poolId_,
+            address token,
+            uint256 tokenPriceInEth,
+            uint256 feesBps,
+            uint256 prefund
+        ) = abi.decode(context, (address, uint256, address, uint256, uint256, uint256));
 
-        // convert from gas amount to token amount using FRESH price
+        // NOTE: `actualGasCostInEth` depends on `postOpCost`, which MUST be observed in runtime and adjusted in {_gasCost}.
+        // If the adjusted `postOpCost` doesn't match the actual `postOpCost`, the paymaster will refund an incorrect amount.
         uint256 actualGasCostInEth = _gasCost(actualGasCost, actualUserOpFeePerGas);
         uint256 actualTokenAmount = _erc20Cost(actualGasCostInEth, tokenPriceInEth, feesBps);
 
-        // transfer the excess token amount to the user
-        IERC20(token).safeTransfer(sender, prefund - actualTokenAmount);
+        // refund the excess token amount to the user
+        _refund(sender, token, prefund - actualTokenAmount);
 
-        // track the gas spent in the token pool
-        // @TODO: there is a potential issue here that must be improved:
-        // We are approximating `actualGasCostInEth` by approximating `postOpCost`, which is unknown at this point in runtime,
-        // and therefore the deltaError may unsynchonize the assets of the token pool, by making the paymaster think this
-        // userOp decreased the deposited eth by more or less than it did, messing accountability by small deltas at a time.
-        _decreaseAssets(uint256(uint160(token)), actualGasCostInEth);
+        // track token reserves and eth consumed by this pool
+        _decreaseAssets(poolId_, actualGasCostInEth);
     }
 
+    /// @dev Refunds `amount` of `token` to `sender`.
+    function _refund(address sender, address token, uint256 amount) internal virtual {
+        IERC20(token).safeTransfer(sender, amount);
+    }
+
+    /// @dev Calculates the gas cost of the user operation.
     function _gasCost(uint256 cost, uint256 feePerGas)
         internal
         view
@@ -218,66 +318,69 @@ contract OpenPaymaster is BasePaymaster, EntryPointVault {
         return 1e18;
     }
 
-    /// @dev Over-estimates the cost of the post-operation logic
+    /// @dev Sets the post-operation cost.
+    /// WARNING: This value must be calibrated empirically.
     function _postOpCost() internal pure returns (uint256) {
-        return 19_259;
+        return 19_146;
     }
 
-    // @dev Allows any permissionless `rebalancer` to rebalance the pool by buying tokens with eth
-    // at a discount price of `rebalancingFeeBps` basis points, an economic incentive paid by
-    // the users to the rebalancers to keep the pools balanced and healthy.
-    function rebalance(address token, uint256 tokenAmount, address receiver)
+    /// @dev Allows any permissionless rebalancer to buy token reserves from a pool at a discount,
+    /// replenishing its ETH reserves. The discount is `rebalancingFeeBps` of the oracle price,
+    /// providing an arbitrage incentive to keep pools solvent.
+    function rebalance(uint256 poolId_, uint256 tokenAmount, address receiver)
         public
         payable
         returns (uint256 ethAmountAfterDiscount)
     {
         require(tokenAmount > 0, InvalidAmount(tokenAmount));
 
-        // get the oracle and validate the pool exists
-        Pool memory pool = pools[token];
-        require(pool.oracle != address(0), PoolNotInitialized(token));
-
-        // validate the pool has enough tokenAmount to sell
-        require(getPoolTokenReserves(token) >= tokenAmount, PoolNotEnoughTokenReserves(tokenAmount));
+        Pool memory pool = pools[poolId_];
+        require(address(pool.oracle) != address(0), PoolNotInitialized(poolId_));
+        require(
+            getPoolTokenReserves(poolId_) >= tokenAmount, PoolNotEnoughTokenReserves(tokenAmount)
+        );
 
         // query the token price from oracle
-        uint256 tokenPriceInEth = IOracle(pool.oracle).getTokenPriceInEth(token);
+        uint256 tokenPriceInEth = pool.oracle.getTokenPriceInEth(address(pool.token));
 
         // calculate the required eth amount for buying the token amount
         uint256 ethAmount = (tokenAmount * tokenPriceInEth) / 1e18;
 
-        // calculate the eth amount after the rebalancing discount
-        ethAmountAfterDiscount = ethAmount - ((ethAmount * pool.rebalancingFeeBps) / 10000);
+        // The rebalancer pays base cost + LP fee only, keeping the rebalancing fee as profit.
+        // ethAmount already includes both fees (it was priced as gas × (1 + lpFee + rebalancingFee)).
+        // Stripping out the rebalancing fee portion: ethAmount × (1 + lpFee) / (1 + lpFee + rebalancingFee).
+        // This ensures LP earns exactly lpFee and rebalancer earns exactly rebalancingFee of actual gas cost.
+        uint256 totalFeeBps = uint256(pool.lpFeeBps) + uint256(pool.rebalancingFeeBps);
+        ethAmountAfterDiscount = (ethAmount * (10000 + pool.lpFeeBps)) / (10000 + totalFeeBps);
 
-        // validate the msg.value amount is enough to cover the eth amount after the rebalancing discount
         require(
             msg.value >= ethAmountAfterDiscount, NotEnoughEthSent(msg.value, ethAmountAfterDiscount)
         );
 
-        // track the eth added to the pool for the shares accountability
-        _increaseAssets(uint256(uint160(token)), ethAmountAfterDiscount);
+        // track the eth added to the pool and the tokens leaving it
+        _increaseAssets(poolId_, ethAmountAfterDiscount);
 
         // put the eth into the entrypoint
         entryPoint().depositTo{value: ethAmountAfterDiscount}(address(this));
 
         // send the bought tokens to the receiver
-        IERC20(token).safeTransfer(receiver, tokenAmount);
+        IERC20(pool.token).safeTransfer(receiver, tokenAmount);
 
-        // send back any excess eth to the rebalancer
+        // refund any excess eth to the rebalancer
         uint256 excessEth = msg.value - ethAmountAfterDiscount;
         if (excessEth > 0) payable(msg.sender).transfer(excessEth);
 
-        emit PoolRebalanced(token, ethAmountAfterDiscount, tokenAmount);
+        emit PoolRebalanced(poolId_, ethAmountAfterDiscount, tokenAmount);
     }
 
-    // returns the current eth reserves for a given token pool
-    function getPoolEthReserves(address token) public view returns (uint256 ethReserves) {
-        return totalAssets(uint256(uint160(token)));
+    // returns the ETH reserves for a given pool
+    function getPoolEthReserves(uint256 poolId_) public view returns (uint256) {
+        return totalAssets(poolId_);
     }
 
-    // returns the current token reserves for a given token pool
-    function getPoolTokenReserves(address token) public view returns (uint256 tokenReserves) {
-        return IERC20(token).balanceOf(address(this));
+    // returns the token reserves for a given pool
+    function getPoolTokenReserves(uint256 poolId_) public view returns (uint256) {
+        return pools[poolId_].token.balanceOf(address(this));
     }
 
     // required override by Solidity

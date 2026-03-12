@@ -11,6 +11,7 @@ import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 // Internal
 import {OpenPaymaster} from "../contracts/core/OpenPaymaster.sol";
+import {IOracle} from "../contracts/interfaces/IOracle.sol";
 import {UserOpHelper} from "../test/utils/UserOpHelper.sol";
 // Mocks
 import {SimpleAccount7702Mock} from "../test/mocks/SimpleAccount7702Mock.sol";
@@ -42,7 +43,7 @@ contract OpenPaymasterTest is Test, UserOpHelper {
     ERC20Mock public token;
 
     // The ID of the token pool
-    uint256 tokenId;
+    uint256 public poolId;
 
     // The Oracle Mock
     OracleMock public oracleMock;
@@ -57,16 +58,6 @@ contract OpenPaymasterTest is Test, UserOpHelper {
 
     // Someone receiving tokens from "EOA" because of the sponsored userop
     address receiver;
-
-    struct GasConfiguration {
-        uint256 callGasLimit; // The amount of gas to allocate the main execution call
-        uint256 verificationGasLimit; //The amount of gas to allocate for the verification step
-        uint256 preVerificationGas; // Extra gas to pay the bundler
-        uint256 paymasterVerificationGasLimit; // The amount of gas to allocate for the paymaster validation code (only if paymaster exists)
-        uint256 paymasterPostOpGasLimit; // The amount of gas to allocate for the paymaster post-operation code (only if paymaster exists)
-        uint256 maxFeePerGas; // Maximum fee per gas (similar to EIP-1559 max_fee_per_gas)
-        uint256 maxPriorityFeePerGas; // Maximum priority fee per gas (similar to EIP-1559 max_priority_fee_per_gas)
-    }
 
     function setUp() public {
         // deploy the entrypoint
@@ -84,19 +75,16 @@ contract OpenPaymasterTest is Test, UserOpHelper {
 
         // create a ERC20 with permit (simulating USDC)
         token = new ERC20Mock(18);
-        tokenId = uint256(uint160(address(token)));
 
-        // Set token price:
-        // USDC = $1.00 
-        // ETH = $2500.00 
-        // This gives: 1 USDC = 0.0004 ETH = 400000000000000 wei
-        oracleMock.setTokenPriceInEth(address(token), 400000000000000);
+        // Set token price: 1 token = 1 ETH (1:1 for readable test output)
+        oracleMock.setTokenPriceInEth(address(token), 1e18);
 
         // Deploy the ECDSA account to delegate to
         account = new SimpleAccount7702Mock();
 
-        // initialize the pool
-        paymaster.initializePool(address(token), 100, 100, address(oracleMock));
+        // initialize the pool and derive its deterministic id
+        paymaster.initializePool(IERC20(address(token)), IOracle(address(oracleMock)), 100, 100);
+        poolId = paymaster.poolId(IERC20(address(token)), IOracle(address(oracleMock)), 100, 100);
 
         // create accounts
         (bundler) = makeAddr("bundler");
@@ -137,51 +125,68 @@ contract OpenPaymasterTest is Test, UserOpHelper {
         assertEq(result, IERC1271.isValidSignature.selector);
     }
 
-    function test_sponsor_user_operation() public {
+    function test_sponsor_user_operation_ERC20_TRANSFER_FROM() public {
         // 1. EOA has 1000 tokens but no eth.
         token.mint(EOA, 1000e18);
         assertEq(token.balanceOf(EOA), 1000e18);
 
+        // These doesn't have any native currency at first.
         uint256 userBalanceBefore = EOA.balance;
+        uint256 paymasterBalanceBefore = address(paymaster).balance;
+        uint256 entrypointBalanceBefore = entryPoint.balanceOf(address(paymaster));
+        assertEq(userBalanceBefore, 0, "user balance should be 0");
+        assertEq(paymasterBalanceBefore, 0, "paymaster balance should be 0");
+        assertEq(entrypointBalanceBefore, 0, "entrypoint balance should be 0");
+
+        // These have some native currency at first.
         uint256 lpBalanceBefore = lp.balance;
         uint256 rebalancerBalanceBefore = rebalancer.balance;
         uint256 bundlerBalanceBefore = bundler.balance;
-        uint256 entrypointBalanceBefore = entryPoint.balanceOf(address(paymaster));
-        assertEq(userBalanceBefore, 0);
-        assertEq(entrypointBalanceBefore, 0);
+        assertGt(lpBalanceBefore, 0, "lp balance should be greater than 0");
+        assertGt(rebalancerBalanceBefore, 0, "rebalancer balance should be greater than 0");
+        assertGt(bundlerBalanceBefore, 0, "bundler balance should be greater than 0");
 
+        // These have some tokens at first.
         uint256 userTokensBefore = token.balanceOf(EOA);
+        assertGt(userTokensBefore, 0, "user tokens should be greater than 0");
+
+        // These don't have any tokens at first.
+                uint256 lpTokensBefore = token.balanceOf(lp);
+        uint256 paymasterTokensBefore = token.balanceOf(address(paymaster));
         uint256 rebalancerTokensBefore = token.balanceOf(rebalancer);
+                assertEq(lpTokensBefore, 0, "lp tokens should be 0");
+        assertEq(paymasterTokensBefore, 0, "paymaster tokens should be 0");
+        assertEq(rebalancerTokensBefore, 0, "rebalancer tokens should be 0");
 
-        // lp deposits 1 eth for the token pool
-        vm.startPrank(lp);
-        paymaster.deposit{value: 1e18}(1e18, lp, tokenId);
-        vm.stopPrank();
 
-        // paymater now has 1 eth deposited in the entrypoint
+        // lp deposits 1 eth in the token pool
+        vm.prank(lp);
+        paymaster.deposit{value: 1e18}(1e18, lp, poolId);
+
+        // paymaster now has 1 eth deposited in the entrypoint
         assertEq(entryPoint.balanceOf(address(paymaster)), 1e18);
 
-        // paymaster now has 1 eth deposited in the token pool
-        assertEq(paymaster.totalAssets(tokenId), 1e18);
+        // the poolId now has 1 eth deposited in the paymaster
+        assertEq(paymaster.totalAssets(poolId), 1e18);
 
-        // paymaster has emited 1e18 shares for the lp
-        assertEq(paymaster.totalSupply(tokenId), 1e18);
+        // the poolId has emited 1e18 shares for the lp
+        assertEq(paymaster.totalSupply(poolId), 1e18);
 
-        // lp now has 1e18 shares of the token pool
-        assertEq(paymaster.balanceOf(lp, tokenId), 1e18);
+        // lp now has 1e18 shares of the poolId
+        assertEq(paymaster.balanceOf(lp, poolId), 1e18);
 
         // user approves the paymaster to spend the tokens
-        // will later be refactored into Permit1+Permit2 for gasless approval.
+        // note: this wouldn't be necessary for ERC-2612 or ERC-3009 payment modes
         vm.prank(EOA);
         token.approve(address(paymaster), type(uint256).max);
-        assertEq(token.allowance(EOA, address(paymaster)), type(uint256).max);
+        assertEq(token.allowance(EOA, address(paymaster)), type(uint256).max, "allowance should be max");
 
-        // 2. Delegate to the account
+        // 2. Delegate to the smart account implementation to be ERC-4337 compatible
         Vm.SignedDelegation memory signedDelegation =
             vm.signDelegation(address(account), EOAPrivateKey);
         vm.attachDelegation(signedDelegation);
 
-        GasConfiguration memory gasConfig = GasConfiguration({
+        UserOpHelper.GasConfiguration memory gasConfig = UserOpHelper.GasConfiguration({
             preVerificationGas: 1_000, // Extra gas to pay the bundler operational costs such as bundle tx cost and entrypoint static code execution.
             verificationGasLimit: 49_990, // The amount of gas to allocate for the verification step
             paymasterVerificationGasLimit: 100_000, // The amount of gas to allocate for the paymaster validation code (increased for Pyth oracle calls + token transfer)
@@ -191,21 +196,15 @@ contract OpenPaymasterTest is Test, UserOpHelper {
             maxFeePerGas: 1 gwei // Maximum fee per gas (similar to EIP-1559 max_fee_per_gas)
         });
 
-        // 3. Build paymaster data with Pyth price updates
-        // In production, priceUpdateData would come from Hermes API
-        // For testing with mock, we pass empty array
-        bytes[] memory priceUpdateData = new bytes[](0);
-
+        // 3. Build paymaster data
         bytes memory paymasterData = buildPaymasterData(
-            address(paymaster), // paymaster
-            uint128(gasConfig.paymasterVerificationGasLimit), // verification gas limit
-            uint128(gasConfig.paymasterPostOpGasLimit), // post-op gas limit
-            address(token),
-            priceUpdateData // Pyth price update data from Hermes
+            address(paymaster),
+            uint128(gasConfig.paymasterVerificationGasLimit),
+            uint128(gasConfig.paymasterPostOpGasLimit),
+            poolId,
+            uint8(OpenPaymaster.PaymentMode.ERC20_TRANSFER_FROM),
+            ""
         );
-        console.log("paymaster data: ");
-        console.logBytes(paymasterData);
-        console.log("paymaster data length (bytes):", paymasterData.length / 2 - 1); // -1 for '0x'
 
         // 4. Build calldata, where account sends 1 token to receiver
         bytes memory callData = abi.encodeWithSelector(
@@ -243,92 +242,87 @@ contract OpenPaymasterTest is Test, UserOpHelper {
         vm.stopPrank();
         console.log("Sponsoring done!");
 
-        uint256 lpAssetsAfterSponsoring = paymaster.maxWithdraw(lp, tokenId);
-        uint256 totalAssetsAfterSponsoring = paymaster.totalAssets(tokenId);
-        uint256 entryPointDepositAfterSponsoring = entryPoint.balanceOf(address(paymaster));
+        uint256 lpETHAfterSponsoring = paymaster.maxWithdraw(lp, poolId);
+        uint256 poolETHAfterSponsoring = paymaster.totalAssets(poolId);
+        uint256 entryPointETHAfterSponsoring = entryPoint.balanceOf(address(paymaster));
 
-        int256 entryPointVslpDelta =
-            int256(entryPointDepositAfterSponsoring) - int256(lpAssetsAfterSponsoring);
+        int256 entryPointVslpDelta = int256(entryPointETHAfterSponsoring) - int256(lpETHAfterSponsoring);
         console.log("entry point vs lp delta: ", entryPointVslpDelta);
 
-        assertEq(lpAssetsAfterSponsoring, totalAssetsAfterSponsoring, "lp assets != total assets");
-        assertApproxEqAbs(
-            entryPointDepositAfterSponsoring,
-            lpAssetsAfterSponsoring,
-            1e14, // Increased tolerance to account for Pyth update fees and gas estimation
-            "entry point deposit != lp assets"
-        );
+        assertEq(poolETHAfterSponsoring, entryPointETHAfterSponsoring, "pool ETH != entrypoint ETH");
+        assertEq(lpETHAfterSponsoring, poolETHAfterSponsoring, "lp ETH != pool ETH");
 
         // 8. Rebalancer rebalances the pool buying all the tokens available
         vm.startPrank(rebalancer);
-        uint256 tokenReserves = paymaster.getPoolTokenReserves(address(token));
-        paymaster.rebalance{value: 1e18}(address(token), tokenReserves, rebalancer);
+        uint256 tokenReserves = paymaster.getPoolTokenReserves(poolId);
+        paymaster.rebalance{value: 1e18}(poolId, tokenReserves, rebalancer);
         vm.stopPrank();
 
         // pool should not have tokens any longer
         assertEq(token.balanceOf(address(paymaster)), 0);
 
         // 9. lp withdraws their eth
-        uint256 entrypointDeposit = entryPoint.balanceOf(address(paymaster));
-        console.log("entrypoint deposit: ", entrypointDeposit);
-        uint256 lpAssets = paymaster.maxWithdraw(lp, tokenId);
-        console.log("lp assets: ", lpAssets);
-        uint256 totalAssets = paymaster.totalAssets(tokenId);
-        console.log("total assets: ", totalAssets);
+        uint256 lpAssets = paymaster.maxWithdraw(lp, poolId);
+        uint256 totalAssets = paymaster.totalAssets(poolId);
 
-        // assertGe(entrypointDeposit, lpAssets, "entrypoint deposit should be greater than or equal to lp assets");
-        assertGe(totalAssets, lpAssets, "total assets should be greater than or equal to lp assets");
         assertEq(
             lpAssets,
             totalAssets - 1,
             "lp assets should be the total assets minus the inflation protection"
         );
 
-        // Withdraw only what's available in the entry point to avoid revert
-        uint256 withdrawAmount = lpAssets > entrypointDeposit ? entrypointDeposit : lpAssets;
-
         vm.startPrank(lp);
-        paymaster.withdraw(withdrawAmount, lp, lp, tokenId);
+        paymaster.withdraw(lpAssets, lp, lp, poolId);
         vm.stopPrank();
 
         uint256 userBalanceAfter = EOA.balance;
+        uint256 paymasterBalanceAfter = address(paymaster).balance;
+        uint256 entrypointBalanceAfter = entryPoint.balanceOf(address(paymaster));
+
         uint256 lpBalanceAfter = lp.balance;
         uint256 rebalancerBalanceAfter = rebalancer.balance;
         uint256 bundlerBalanceAfter = bundler.balance;
-        uint256 entrypointBalanceAfter = entryPoint.balanceOf(address(paymaster));
 
         int256 userDelta = int256(userBalanceAfter) - int256(userBalanceBefore);
         int256 lpDelta = int256(lpBalanceAfter) - int256(lpBalanceBefore);
         int256 rebalancerDelta = int256(rebalancerBalanceAfter) - int256(rebalancerBalanceBefore);
         int256 bundlerDelta = int256(bundlerBalanceAfter) - int256(bundlerBalanceBefore);
         int256 entrypointDelta = int256(entrypointBalanceAfter) - int256(entrypointBalanceBefore);
+        int256 paymasterDelta = int256(paymasterBalanceAfter) - int256(paymasterBalanceBefore);
 
         uint256 userTokensAfter = token.balanceOf(EOA);
         uint256 lpTokensAfter = token.balanceOf(lp);
+        uint256 paymasterTokensAfter = token.balanceOf(address(paymaster));
         uint256 rebalancerTokensAfter = token.balanceOf(rebalancer);
 
-        // lp should not have received any tokens
-        assertEq(lpTokensAfter, 0);
-
+        int256 lpTokensDelta = int256(lpTokensAfter) - int256(lpTokensBefore);
         int256 userTokensDelta = int256(userTokensAfter) - int256(userTokensBefore);
         int256 rebalancerTokensDelta =
             int256(rebalancerTokensAfter) - int256(rebalancerTokensBefore);
+        int256 paymasterTokensDelta = int256(paymasterTokensAfter) - int256(paymasterTokensBefore);
 
-        int256 rebalancerProfit = rebalancerTokensDelta + rebalancerDelta;
+        console.log("user eth delta", userDelta);
+        console.log("user tokens delta", userTokensDelta + 1e18);
+
+        console.log("lp tokens delta", lpTokensDelta);
+        console.log("lp eth delta", lpDelta);
+
+        console.log("rebalancer eth delta", rebalancerDelta);
+        console.log("rebalancer tokens delta", rebalancerTokensDelta);
+
+        console.log("rebalancer profit", rebalancerDelta + rebalancerTokensDelta);
+
+        console.log("bundler eth delta", bundlerDelta);
+
+        console.log("entrypoint eth delta", entrypointDelta);
+
+        console.log("paymaster eth delta", paymasterDelta);
+        console.log("paymaster tokens delta", paymasterTokensDelta);
 
         // user should not have paid neither received any eth
         assertEq(userDelta, 0);
 
-        console.log("user tokens delta", userTokensDelta + 1e18);
-
-        console.log("lp eth delta (profit)", lpDelta);
-
-        console.log("rebalancer profit (1eth=1token)", rebalancerProfit);
-
-        console.log("bundler eth delta (profit)", bundlerDelta);
-
-        console.log("entrypoint eth delta", entrypointDelta);
-
-        assertEq(entrypointDelta, 1, "entrypoint eth delta should be exactly 1, otherwise the postOp cost is wrongly estimated");
+        // lp should not have received any tokens
+        assertEq(lpTokensAfter, 0);
     }
 }
