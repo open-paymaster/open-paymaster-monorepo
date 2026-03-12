@@ -1,3 +1,6 @@
 [submodule "contracts-foundry/lib/account-abstraction"]
 	path = contracts-foundry/lib/account-abstraction
 	url = https://github.com/eth-infinitism/account-abstraction
+[submodule "contracts/lib/openzeppelin-community-contracts"]
+	path = contracts/lib/openzeppelin-community-contracts
+	url = https://github.com/OpenZeppelin/openzeppelin-community-contracts
