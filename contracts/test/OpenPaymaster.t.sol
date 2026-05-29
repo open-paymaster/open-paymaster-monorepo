@@ -11,6 +11,7 @@ import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 // Internal
 import {OpenPaymaster} from "../contracts/core/OpenPaymaster.sol";
+import {IOpenPaymaster} from "../contracts/interfaces/IOpenPaymaster.sol";
 import {IOracle} from "../contracts/interfaces/IOracle.sol";
 import {UserOpHelper} from "../test/utils/UserOpHelper.sol";
 // Mocks
@@ -59,6 +60,9 @@ contract OpenPaymasterTest is Test, UserOpHelper {
     // Someone receiving tokens from "EOA" because of the sponsored userop
     address receiver;
 
+    // The address authorized to unstake the paymaster's stake
+    address designatedStaker;
+
     function setUp() public {
         // deploy the entrypoint
         deployCodeTo(
@@ -71,7 +75,8 @@ contract OpenPaymasterTest is Test, UserOpHelper {
         oracleMock = new OracleMock();
 
         // deploy the paymaster
-        paymaster = new OpenPaymaster();
+        designatedStaker = makeAddr("designatedStaker");
+        paymaster = new OpenPaymaster(designatedStaker);
 
         // create a ERC20 with permit (simulating USDC)
         token = new ERC20Mock(18);
@@ -151,13 +156,12 @@ contract OpenPaymasterTest is Test, UserOpHelper {
         assertGt(userTokensBefore, 0, "user tokens should be greater than 0");
 
         // These don't have any tokens at first.
-                uint256 lpTokensBefore = token.balanceOf(lp);
+        uint256 lpTokensBefore = token.balanceOf(lp);
         uint256 paymasterTokensBefore = token.balanceOf(address(paymaster));
         uint256 rebalancerTokensBefore = token.balanceOf(rebalancer);
-                assertEq(lpTokensBefore, 0, "lp tokens should be 0");
+        assertEq(lpTokensBefore, 0, "lp tokens should be 0");
         assertEq(paymasterTokensBefore, 0, "paymaster tokens should be 0");
         assertEq(rebalancerTokensBefore, 0, "rebalancer tokens should be 0");
-
 
         // lp deposits 1 eth in the token pool
         vm.prank(lp);
@@ -179,7 +183,9 @@ contract OpenPaymasterTest is Test, UserOpHelper {
         // note: this wouldn't be necessary for ERC-2612 or ERC-3009 payment modes
         vm.prank(EOA);
         token.approve(address(paymaster), type(uint256).max);
-        assertEq(token.allowance(EOA, address(paymaster)), type(uint256).max, "allowance should be max");
+        assertEq(
+            token.allowance(EOA, address(paymaster)), type(uint256).max, "allowance should be max"
+        );
 
         // 2. Delegate to the smart account implementation to be ERC-4337 compatible
         Vm.SignedDelegation memory signedDelegation =
@@ -202,7 +208,7 @@ contract OpenPaymasterTest is Test, UserOpHelper {
             uint128(gasConfig.paymasterVerificationGasLimit),
             uint128(gasConfig.paymasterPostOpGasLimit),
             poolId,
-            uint8(OpenPaymaster.PaymentMode.ERC20_TRANSFER_FROM),
+            uint8(IOpenPaymaster.PaymentMode.ERC20_TRANSFER_FROM),
             ""
         );
 
@@ -246,7 +252,8 @@ contract OpenPaymasterTest is Test, UserOpHelper {
         uint256 poolETHAfterSponsoring = paymaster.totalAssets(poolId);
         uint256 entryPointETHAfterSponsoring = entryPoint.balanceOf(address(paymaster));
 
-        int256 entryPointVslpDelta = int256(entryPointETHAfterSponsoring) - int256(lpETHAfterSponsoring);
+        int256 entryPointVslpDelta =
+            int256(entryPointETHAfterSponsoring) - int256(lpETHAfterSponsoring);
         console.log("entry point vs lp delta: ", entryPointVslpDelta);
 
         assertEq(poolETHAfterSponsoring, entryPointETHAfterSponsoring, "pool ETH != entrypoint ETH");

@@ -13,12 +13,13 @@ import {IERC20Permit} from "@openzeppelin/contracts/token/ERC20/extensions/IERC2
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 // Internal
-import {BasePaymaster} from "./BasePaymaster.sol";
-import {EntryPointVault} from "./EntryPointVault.sol";
+import {PaymasterCore} from "./PaymasterCore.sol";
+import {ERC6909NativeVault} from "./ERC6909NativeVault.sol";
 import {IOracle} from "../interfaces/IOracle.sol";
 import {IERC3009} from "../interfaces/IERC3009.sol";
 import {IPermit2} from "../interfaces/IPermit2.sol";
 import {ISignatureTransfer} from "../interfaces/IPermit2.sol";
+import {IOpenPaymaster} from "../interfaces/IOpenPaymaster.sol";
 
 /// @title OpenPaymaster
 /// @notice A trustless paymaster that allows users to pay for gas fees with any token.
@@ -41,76 +42,20 @@ import {ISignatureTransfer} from "../interfaces/IPermit2.sol";
 /// - Rework `rebalancingFeeBps` to be a relationship between the token reserves and the eth reserves.
 ///   A curve may be implemented where the rebalancing the fee is maximum at minimun eth reserves and minimum at maximum eth reserves.
 ///
-contract OpenPaymaster is BasePaymaster, EntryPointVault {
+contract OpenPaymaster is PaymasterCore, ERC6909NativeVault, IOpenPaymaster {
     using ERC4337Utils for PackedUserOperation;
     using SafeERC20 for IERC20;
     using Math for *;
 
-    /// @dev Canonical Uniswap Permit2 deployment address
-    address internal constant PERMIT2 = 0x000000000022D473030F116dDEE9F6B43aC78BA3;
-
-    struct Pool {
-        // the token that the pool accepts as gas payment
-        IERC20 token;
-        // the oracle that provides the token price in ETH
-        IOracle oracle;
-        // the pool LP fee expressed in basis points (bps), i.e: 100 bps = 1%
-        uint24 lpFeeBps;
-        // the pool rebalancing fee expressed in basis points (bps), i.e: 100 bps = 1%
-        uint24 rebalancingFeeBps;
-    }
-
-    enum PaymentMode {
-        ERC20_TRANSFER_FROM,
-        ERC2612_PERMIT,
-        ERC3009_AUTHORIZATION,
-        PERMIT2_SIGNATURE_TRANSFER
-    }
-
-    /// @dev Emitted when a new pool is initialized
-    event PoolInitialized(
-        uint256 indexed poolId,
-        address indexed token,
-        address oracle,
-        uint24 lpFeeBps,
-        uint24 rebalancingFeeBps
-    );
-
-    /// @dev Emitted when a pool is rebalanced
-    event PoolRebalanced(uint256 indexed poolId, uint256 ethAmount, uint256 tokenAmount);
-
-    /// @dev Thrown when a pool is already initialized
-    error PoolAlreadyInitialized(uint256 poolId);
-
-    /// @dev Thrown when a pool is not initialized
-    error PoolNotInitialized(uint256 poolId);
-
-    /// @dev Thrown when a pool does not have enough eth reserves
-    error PoolNotEnoughEthReserves(uint256 ethRequired);
-
-    /// @dev Thrown when a pool does not have enough token reserves
-    error PoolNotEnoughTokenReserves(uint256 tokensRequired);
-
-    /// @dev Thrown when an invalid token is provided
-    error InvalidToken(address token);
-
-    /// @dev Thrown when an invalid oracle is provided
-    error InvalidOracle(address oracle);
-
-    /// @dev Thrown when an invalid pool fee configuration is provided
-    error InvalidPoolFeeBps(uint24 lpFeeBps, uint24 rebalancingFeeBps);
-
-    /// @dev Thrown when not enough eth is sent
-    error NotEnoughEthSent(uint256 ethSent, uint256 ethRequired);
-
-    /// @dev Thrown when an invalid amount is provided
-    error InvalidAmount(uint256 amount);
-
-    /// @dev Thrown when an unsupported payment mode is provided
-    error UnsupportedPaymentMode(uint8 mode);
+    /// @dev The address of the designated staker who can unstake the paymaster's stake.
+    address immutable designatedStaker;
 
     /// @dev Mapping of initialized pools keyed by `poolId`
     mapping(uint256 poolId => Pool pool) public pools;
+
+    constructor(address _designatedStaker) {
+        designatedStaker = _designatedStaker;
+    }
 
     /// @dev Deterministic pool identifier derived from its parameters.
     function poolId(IERC20 token, IOracle oracle, uint24 lpFeeBps, uint24 rebalancingFeeBps)
@@ -141,13 +86,61 @@ contract OpenPaymaster is BasePaymaster, EntryPointVault {
         emit PoolInitialized(id, address(token), address(oracle), lpFeeBps, rebalancingFeeBps);
     }
 
+    /// @dev Disable since depositors needs to specify which pool they're depositing liquidity for.
+    function deposit() public payable virtual override {
+        revert("Use deposit(uint256 assets, address receiver, uint256 id) instead.");
+    }
+
+    /// @dev Disable since depositors needs to specify which pool they're withdrawing liquidity from.
+    function withdraw(address payable, uint256) public virtual override {
+        revert("Use withdraw(uint256 assets, address receiver, address owner, uint256 id) instead.");
+    }
+
+    /// @dev Deposits `assets` of ETH into the paymaster for the specified `receiver` and `id`.
+    function deposit(uint256 assets, address receiver, uint256 id)
+        public
+        payable
+        virtual
+        override
+        returns (uint256)
+    {
+        // deposit ETH to the entry point in name of this paymaster.
+        PaymasterCore.deposit();
+        // accounts the assets and mints shares to the caller.
+        return super.deposit(uint256(assets), receiver, id);
+    }
+
+    /// @dev Withdraws `assets` of ETH from the paymaster for the specified `receiver` and `id`.
+    function withdraw(uint256 assets, address receiver, address owner, uint256 id)
+        public
+        virtual
+        override
+        returns (uint256)
+    {
+        // burns shares and decreases the assets.
+        uint256 shares = super.withdraw(uint256(assets), receiver, owner, id);
+        // withdraw ETH from the entry point in name of this paymaster.
+        PaymasterCore.withdraw(payable(receiver), uint256(assets));
+        return shares;
+    }
+
+    /// @inheritdoc PaymasterCore
+    function _authorizeWithdraw() internal virtual override {
+        // no-op.
+    }
+
+    /// @inheritdoc PaymasterCore
+    function _authorizeUnstake() internal virtual override {
+        require(msg.sender == designatedStaker, "msg.sender!=designatedStaker");
+    }
+
     /// @dev Validates the user operation and returns the context and validation data.
     ///
     /// The paymaster is prefunded with the selected payment mode that must be encoded in the `paymasterData`.
     ///
     /// Paymaster data layout: abi.encode(uint256 poolId, uint8 mode, bytes paymentData)
     ///  uint256 poolId        — identifies the pool (use {poolId} to compute it off-chain)
-    ///  uint8 mode            — payment collection method (see {PaymentMode})
+    ///  uint8 paymentMode            — payment collection method (see {PaymentMode})
     ///  bytes paymentData     — ABI-encoded, mode-specific authorization data (empty for TRANSFER_FROM)
     ///
     function _validatePaymasterUserOp(PackedUserOperation calldata userOp, bytes32, uint256 maxCost)
@@ -157,7 +150,7 @@ contract OpenPaymaster is BasePaymaster, EntryPointVault {
         returns (bytes memory context, uint256 validationData)
     {
         // decode the pool id, payment mode, and mode-specific authorization data
-        (uint256 poolId_, uint8 mode, bytes memory paymentData) =
+        (uint256 poolId_, uint8 paymentMode, bytes memory paymentData) =
             abi.decode(userOp.paymasterData(), (uint256, uint8, bytes));
 
         // verify the pool is initialized
@@ -178,7 +171,7 @@ contract OpenPaymaster is BasePaymaster, EntryPointVault {
         uint256 prefund = _erc20Cost(gasCost, tokenPriceInEth, feesBps);
 
         // collect the prefund from the user according to the payment mode
-        if (!_prefund(userOp.sender, address(pool.token), mode, paymentData, prefund)) {
+        if (!_prefund(userOp.sender, address(pool.token), paymentMode, paymentData, prefund)) {
             return (bytes(""), ERC4337Utils.SIG_VALIDATION_FAILED);
         }
 
@@ -196,24 +189,28 @@ contract OpenPaymaster is BasePaymaster, EntryPointVault {
     /// - 2: {PaymentMode.ERC3009_AUTHORIZATION} ERC-3009 receiveWithAuthorization (gasless)
     /// - 3: {PaymentMode.PERMIT2_SIGNATURE_TRANSFER} Uniswap Permit2 SignatureTransfer (requires prior Permit2 ERC20 approval)
     ///
+    /// TBD: Maybe turn into a library, like "PaymentMode.sol" or "Modded transfer from"
+    ///
     function _prefund(
         address sender,
         address token,
-        uint8 mode,
+        uint8 paymentMode,
         bytes memory paymentData,
         uint256 amount
     ) internal virtual returns (bool) {
-        if (mode == uint8(PaymentMode.ERC20_TRANSFER_FROM)) {
+        if (paymentMode == uint8(PaymentMode.ERC20_TRANSFER_FROM)) {
             return IERC20(token).trySafeTransferFrom(sender, address(this), amount);
         }
-        if (mode == uint8(PaymentMode.ERC2612_PERMIT)) {
+
+        if (paymentMode == uint8(PaymentMode.ERC2612_PERMIT)) {
             (uint256 deadline, uint8 v, bytes32 r, bytes32 s) =
                 abi.decode(paymentData, (uint256, uint8, bytes32, bytes32));
             IERC20Permit(token).permit(sender, address(this), amount, deadline, v, r, s);
             IERC20(token).safeTransferFrom(sender, address(this), amount);
             return true;
         }
-        if (mode == uint8(PaymentMode.ERC3009_AUTHORIZATION)) {
+
+        if (paymentMode == uint8(PaymentMode.ERC3009_AUTHORIZATION)) {
             (
                 uint256 validAfter,
                 uint256 validBefore,
@@ -228,10 +225,11 @@ contract OpenPaymaster is BasePaymaster, EntryPointVault {
                 );
             return true;
         }
-        if (mode == uint8(PaymentMode.PERMIT2_SIGNATURE_TRANSFER)) {
+
+        if (paymentMode == uint8(PaymentMode.PERMIT2_SIGNATURE_TRANSFER)) {
             (uint256 nonce, uint256 deadline, bytes memory signature) =
                 abi.decode(paymentData, (uint256, uint256, bytes));
-            IPermit2(PERMIT2)
+            permit2()
                 .permitTransferFrom(
                     ISignatureTransfer.PermitTransferFrom({
                         permitted: ISignatureTransfer.TokenPermissions({
@@ -248,7 +246,7 @@ contract OpenPaymaster is BasePaymaster, EntryPointVault {
                 );
             return true;
         } else {
-            revert UnsupportedPaymentMode(mode);
+            revert UnsupportedPaymentMode(paymentMode);
         }
     }
 
@@ -321,7 +319,7 @@ contract OpenPaymaster is BasePaymaster, EntryPointVault {
     /// @dev Sets the post-operation cost.
     /// WARNING: This value must be calibrated empirically.
     function _postOpCost() internal pure returns (uint256) {
-        return 19_146;
+        return 19_137;
     }
 
     /// @dev Allows any permissionless rebalancer to buy token reserves from a pool at a discount,
@@ -383,15 +381,8 @@ contract OpenPaymaster is BasePaymaster, EntryPointVault {
         return pools[poolId_].token.balanceOf(address(this));
     }
 
-    // required override by Solidity
-    // returns the entryPoint defined by the `BasePaymaster` contract.
-    function entryPoint()
-        public
-        view
-        virtual
-        override(BasePaymaster, EntryPointVault)
-        returns (IEntryPoint)
-    {
-        return super.entryPoint();
+    /// @dev Canonical Uniswap Permit2 deployment address
+    function permit2() public view virtual returns (IPermit2) {
+        return IPermit2(0x000000000022D473030F116dDEE9F6B43aC78BA3);
     }
 }
